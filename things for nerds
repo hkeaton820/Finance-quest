@@ -1,0 +1,491 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import { motion } from 'framer-motion';
+
+import ClickArea from '@/components/game/ClickArea';
+import StatsBar from '@/components/game/StatsBar';
+import IncomePanel from '@/components/game/IncomePanel';
+import UpgradesPanel from '@/components/game/UpgradesPanel';
+import SavingsPanel from '@/components/game/SavingsPanel';
+import AchievementsPanel from '@/components/game/AchievementsPanel';
+import SettingsPanel from '@/components/game/SettingsPanel';
+import FriendsPanel from '@/components/game/FriendsPanel';
+import TipModal from '@/components/game/TipModal';
+import BottomTabBar from '@/components/game/BottomTabBar';
+import MobileHeader from '@/components/game/MobileHeader.jsx';
+import PullToRefresh from '@/components/game/PullToRefresh';
+import ThemeProvider from '@/components/game/ThemeProvider';
+import MascotPopup from '@/components/game/MascotPopup';
+import Tutorial from '@/components/game/Tutorial';
+import DailyGoals from '@/components/game/DailyGoals';
+import StockMarket from '@/components/game/StockMarket';
+import ChallengeEvent from '@/components/game/ChallengeEvent';
+import DynamicEventPopup from '@/components/game/DynamicEventPopup';
+import { pickRandomEvent } from '@/components/game/DynamicEvents';
+import BankruptcyScreen from '@/components/game/BankruptcyScreen';
+import OfflineEarningsModal from '@/components/game/OfflineEarningsModal';
+import { useSounds } from '@/components/game/useSounds';
+import { base44 } from '@/api/base44Client';
+import {
+  UPGRADES,
+  ACHIEVEMENTS,
+  FINANCIAL_TIPS,
+  CHALLENGES,
+  calculateCost
+} from '@/components/game/GameData';
+
+const SAVE_KEY = 'finance_idle_game';
+
+const TABS = [
+  { id: 'income',       label: 'Income'   },
+  { id: 'upgrades',     label: 'Upgrades' },
+  { id: 'savings',      label: 'Savings'  },
+  { id: 'stocks',       label: 'Stocks'   },
+  { id: 'goals',        label: 'Goals'    },
+  { id: 'achievements', label: 'Awards'   },
+  { id: 'friends',      label: 'Friends'  },
+  { id: 'settings',     label: 'Settings' },
+];
+
+const VALID_TABS = TABS.map(t => t.id);
+
+function getTabFromHash() {
+  const hash = window.location.hash.replace('#/', '').replace('#', '');
+  return VALID_TABS.includes(hash) ? hash : 'income';
+}
+
+const LAST_SEEN_KEY = 'finance_last_seen';
+const MAX_OFFLINE_SECONDS = 8 * 3600; // cap at 8 hours
+
+export default function Home() {
+  const [activeTab, setActiveTab] = useState(getTabFromHash);
+  const [user, setUser] = useState(null);
+  const { play } = useSounds();
+
+  useEffect(() => {
+    base44.auth.me().then(setUser).catch(() => {});
+  }, []);
+
+  // Sync hash → state when user navigates back/forward
+  useEffect(() => {
+    const onHashChange = () => setActiveTab(getTabFromHash());
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  const navigateTo = useCallback((tab) => {
+    window.location.hash = `/${tab}`;
+    setActiveTab(tab);
+  }, []);
+
+  const defaultState = {
+    cash: 0,
+    totalEarned: 0,
+    clickPower: 1,
+    passiveIncome: 0,
+    ownedAssets: [],
+    ownedUpgrades: [],
+    achievements: [],
+    emergencyFund: 0,
+    retirementFund: 0,
+    tipsSeen: []
+  };
+
+  const [gameState, setGameState] = useState(() => {
+    try {
+      const saved = localStorage.getItem(SAVE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return { ...defaultState, ...parsed };
+      }
+    } catch (e) {}
+    return defaultState;
+  });
+
+  const [tipModal, setTipModal] = useState({ open: false, tip: '' });
+  const [activeChallenge, setActiveChallenge] = useState(null);
+  const [bankrupt, setBankrupt] = useState(false);
+  const [offlineEarnings, setOfflineEarnings] = useState(null); // { earnings, duration }
+  const [activeDynamicEvent, setActiveDynamicEvent] = useState(null); // { event, bonusAmount }
+  const [dynamicEventMultiplier, setDynamicEventMultiplier] = useState({ passive: 1, click: 1 });
+
+  // Offline earnings on mount
+  useEffect(() => {
+    const lastSeen = parseInt(localStorage.getItem(LAST_SEEN_KEY) || '0', 10);
+    if (lastSeen > 0) {
+      const now = Date.now();
+      const elapsed = Math.min((now - lastSeen) / 1000, MAX_OFFLINE_SECONDS);
+      const saved = (() => { try { return JSON.parse(localStorage.getItem(SAVE_KEY)); } catch { return null; } })();
+      const passiveIncome = saved?.passiveIncome || 0;
+      if (elapsed > 60 && passiveIncome > 0) {
+        const earned = passiveIncome * elapsed;
+        setOfflineEarnings({ earnings: earned, duration: elapsed });
+      }
+    }
+    localStorage.setItem(LAST_SEEN_KEY, Date.now().toString());
+    // Update lastSeen periodically
+    const interval = setInterval(() => {
+      localStorage.setItem(LAST_SEEN_KEY, Date.now().toString());
+    }, 10000);
+    return () => clearInterval(interval);
+  }, []);
+
+  const handleOfflineCollect = useCallback(() => {
+    if (!offlineEarnings) return;
+    setGameState(prev => ({
+      ...prev,
+      cash: prev.cash + offlineEarnings.earnings,
+      totalEarned: prev.totalEarned + offlineEarnings.earnings,
+    }));
+    play('offline');
+    setOfflineEarnings(null);
+  }, [offlineEarnings, play]);
+
+  // Schedule dynamic events (booms, opportunities, crashes)
+  useEffect(() => {
+    if (bankrupt) return;
+    const minDelay = 60000;
+    const maxDelay = 150000;
+    const delay = minDelay + Math.random() * (maxDelay - minDelay);
+    const t = setTimeout(() => {
+      if (gameState.totalEarned < 100) return;
+      if (activeDynamicEvent) return; // don't stack events
+      const event = pickRandomEvent(gameState.totalEarned);
+      if (!event) return;
+      let bonusAmount = 0;
+      if (event.effect === 'cash_bonus_pct') bonusAmount = gameState.totalEarned * event.value;
+      else if (event.effect === 'cash_bonus_flat') bonusAmount = typeof event.value === 'function' ? event.value(gameState.totalEarned) : event.value;
+      else if (event.effect === 'dividend_bonus') bonusAmount = gameState.passiveIncome * event.value;
+      setActiveDynamicEvent({ event, bonusAmount });
+    }, delay);
+    return () => clearTimeout(t);
+  }, [activeDynamicEvent, bankrupt, gameState.totalEarned]);
+
+  const handleDynamicEventAccept = useCallback(() => {
+    if (!activeDynamicEvent) return;
+    const { event, bonusAmount } = activeDynamicEvent;
+
+    if (event.effect === 'cash_bonus_pct' || event.effect === 'cash_bonus_flat' || event.effect === 'dividend_bonus') {
+      setGameState(prev => ({
+        ...prev,
+        cash: prev.cash + bonusAmount,
+        totalEarned: prev.totalEarned + bonusAmount,
+      }));
+    } else if (event.effect === 'passive_multiplier') {
+      setDynamicEventMultiplier(prev => ({ ...prev, passive: event.value }));
+      setTimeout(() => setDynamicEventMultiplier(prev => ({ ...prev, passive: 1 })), (event.duration || 30) * 1000);
+    } else if (event.effect === 'click_multiplier') {
+      setDynamicEventMultiplier(prev => ({ ...prev, click: event.value }));
+      setTimeout(() => setDynamicEventMultiplier(prev => ({ ...prev, click: 1 })), (event.duration || 30) * 1000);
+    }
+    setActiveDynamicEvent(null);
+  }, [activeDynamicEvent]);
+
+  // Schedule random challenge events
+  useEffect(() => {
+    if (bankrupt) return;
+    const minDelay = 45000;
+    const maxDelay = 120000;
+    const delay = minDelay + Math.random() * (maxDelay - minDelay);
+    const t = setTimeout(() => {
+      if (gameState.totalEarned < 50) return; // don't trigger before player has anything
+      const pool = CHALLENGES;
+      const challenge = pool[Math.floor(Math.random() * pool.length)];
+      if (!challenge) return;
+      const cost = Math.floor(challenge.cost(gameState.totalEarned));
+      setActiveChallenge({ ...challenge, cost });
+    }, delay);
+    return () => clearTimeout(t);
+  }, [activeChallenge, bankrupt]);
+
+  const clickMultiplier = (gameState.ownedUpgrades || []).reduce((mult, upgradeId) => {
+    const upgrade = UPGRADES.find(u => u.id === upgradeId);
+    if (upgrade?.effect === 'click_multiplier') return mult * upgrade.value;
+    return mult;
+  }, 1);
+
+  const passiveMultiplier = (gameState.ownedUpgrades || []).reduce((mult, upgradeId) => {
+    const upgrade = UPGRADES.find(u => u.id === upgradeId);
+    if (upgrade?.effect === 'passive_multiplier') return mult * upgrade.value;
+    return mult;
+  }, 1);
+
+  const effectiveClickPower = gameState.clickPower * clickMultiplier * dynamicEventMultiplier.click;
+  const effectivePassiveIncome = gameState.passiveIncome * passiveMultiplier * dynamicEventMultiplier.passive;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SAVE_KEY, JSON.stringify(gameState));
+    } catch (e) {}
+  }, [gameState]);
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      if (effectivePassiveIncome > 0) {
+        setGameState(prev => ({
+          ...prev,
+          cash: prev.cash + effectivePassiveIncome / 10,
+          totalEarned: prev.totalEarned + effectivePassiveIncome / 10
+        }));
+      }
+    }, 100);
+    return () => clearInterval(interval);
+  }, [effectivePassiveIncome]);
+
+  useEffect(() => {
+    const newAchievements = [];
+    ACHIEVEMENTS.forEach(achievement => {
+      if ((gameState.achievements || []).includes(achievement.id)) return;
+      let unlocked = false;
+      if (achievement.type === 'emergency') unlocked = gameState.emergencyFund >= achievement.requirement;
+      else if (achievement.type === 'retirement') unlocked = gameState.retirementFund >= achievement.requirement;
+      else if (achievement.type === 'passive') unlocked = effectivePassiveIncome >= achievement.requirement;
+      else if (achievement.type === 'click_power') unlocked = effectiveClickPower >= achievement.requirement;
+      else if (achievement.type === 'assets_owned') unlocked = (gameState.ownedAssets || []).length >= achievement.requirement;
+      else if (achievement.type === 'upgrades_owned') unlocked = (gameState.ownedUpgrades || []).length >= achievement.requirement;
+      else unlocked = gameState.totalEarned >= achievement.requirement;
+      if (unlocked) newAchievements.push(achievement.id);
+    });
+
+    if (newAchievements.length > 0) {
+      play('achievement');
+      setGameState(prev => ({ ...prev, achievements: [...(prev.achievements || []), ...newAchievements] }));
+      const achievement = ACHIEVEMENTS.find(a => a.id === newAchievements[0]);
+      if (achievement) setTipModal({ open: true, tip: `🎉 Achievement Unlocked: ${achievement.name}! ${achievement.description}` });
+    }
+  }, [gameState.totalEarned, gameState.emergencyFund, gameState.retirementFund, effectivePassiveIncome]);
+
+  useEffect(() => {
+    if ((gameState.tipsSeen || []).length === 0) {
+      const randomTip = FINANCIAL_TIPS[Math.floor(Math.random() * FINANCIAL_TIPS.length)];
+      setTimeout(() => {
+        setTipModal({ open: true, tip: `Welcome to Finance Quest! 💰\n\n${randomTip}` });
+      }, 1000);
+    }
+  }, []);
+
+  const handleEarn = useCallback(() => {
+    setGameState(prev => ({
+      ...prev,
+      cash: prev.cash + effectiveClickPower,
+      totalEarned: prev.totalEarned + effectiveClickPower
+    }));
+  }, [effectiveClickPower]);
+
+  const handleBuyIncome = useCallback((source) => {
+    const owned = gameState.ownedAssets.find(a => a.id === source.id)?.quantity || 0;
+    const cost = calculateCost(source.baseCost, owned);
+    if (gameState.cash >= cost) {
+      play('buy');
+      setGameState(prev => {
+        const existingAsset = prev.ownedAssets.find(a => a.id === source.id);
+        const newAssets = existingAsset
+          ? prev.ownedAssets.map(a => a.id === source.id ? { ...a, quantity: a.quantity + 1 } : a)
+          : [...prev.ownedAssets, { id: source.id, quantity: 1 }];
+        return { ...prev, cash: prev.cash - cost, ownedAssets: newAssets, passiveIncome: prev.passiveIncome + source.baseIncome };
+      });
+    }
+  }, [gameState.cash, gameState.ownedAssets, play]);
+
+  const handleBuyUpgrade = useCallback((upgrade) => {
+    if (gameState.cash >= upgrade.cost && !gameState.ownedUpgrades.includes(upgrade.id)) {
+      play('buy');
+      setGameState(prev => ({ ...prev, cash: prev.cash - upgrade.cost, ownedUpgrades: [...prev.ownedUpgrades, upgrade.id] }));
+    }
+  }, [gameState.cash, gameState.ownedUpgrades, play]);
+
+  const handleTransfer = useCallback((type, amount) => {
+    setGameState(prev => ({
+      ...prev,
+      cash: prev.cash - amount,
+      [type === 'emergency' ? 'emergencyFund' : 'retirementFund']:
+        prev[type === 'emergency' ? 'emergencyFund' : 'retirementFund'] + amount
+    }));
+  }, []);
+
+  const handleClaimReward = useCallback((amount) => {
+    setGameState(prev => ({
+      ...prev,
+      cash: prev.cash + amount,
+      totalEarned: prev.totalEarned + amount,
+    }));
+  }, []);
+
+  const handleChallengeAccept = useCallback(() => {
+    if (!activeChallenge) return;
+    const cost = activeChallenge.cost;
+    setGameState(prev => {
+      const newCash = prev.cash - cost;
+      if (newCash <= 0 && prev.emergencyFund <= 0 && prev.retirementFund <= 0) {
+        // Total bankruptcy
+        setBankrupt(true);
+        return prev;
+      }
+      // Drain emergency fund first, then cash
+      let remaining = cost;
+      let newEmergency = prev.emergencyFund;
+      let newRetirement = prev.retirementFund;
+      let finalCash = prev.cash;
+      if (newEmergency > 0) {
+        const fromEmergency = Math.min(newEmergency, remaining);
+        newEmergency -= fromEmergency;
+        remaining -= fromEmergency;
+      }
+      finalCash -= remaining;
+      if (finalCash < 0) {
+        if (newRetirement + finalCash > 0) {
+          newRetirement += finalCash;
+          finalCash = 0;
+        } else {
+          setBankrupt(true);
+          return prev;
+        }
+      }
+      return { ...prev, cash: Math.max(0, finalCash), emergencyFund: newEmergency, retirementFund: newRetirement };
+    });
+    setActiveChallenge(null);
+  }, [activeChallenge]);
+
+  const handleChallengeDecline = useCallback(() => {
+    if (!activeChallenge) return;
+    const multiplier = activeChallenge.declineCostMultiplier || 1;
+    const cost = Math.floor(activeChallenge.cost * multiplier);
+    setGameState(prev => {
+      const newCash = prev.cash - cost;
+      if (newCash <= 0 && prev.emergencyFund <= 0) {
+        setBankrupt(true);
+        return prev;
+      }
+      return { ...prev, cash: Math.max(0, newCash), passiveIncome: activeChallenge.id === 'job_loss' ? Math.max(0, prev.passiveIncome - prev.passiveIncome * 0.1) : prev.passiveIncome };
+    });
+    setActiveChallenge(null);
+  }, [activeChallenge]);
+
+  const handleReset = useCallback(() => {
+    setGameState({ cash: 0, totalEarned: 0, clickPower: 1, passiveIncome: 0, ownedAssets: [], ownedUpgrades: [], achievements: [], emergencyFund: 0, retirementFund: 0, tipsSeen: [] });
+  }, []);
+
+  const handleBankruptcyRestart = useCallback(() => {
+    setBankrupt(false);
+    setActiveChallenge(null);
+    handleReset();
+    localStorage.removeItem('finance_idle_game');
+  }, [handleReset]);
+
+  const handleRefresh = useCallback(() => new Promise(resolve => setTimeout(resolve, 600)), []);
+
+  const showTip = useCallback((tip) => setTipModal({ open: true, tip }), []);
+
+  const activeLabel = TABS.find(t => t.id === activeTab)?.label ?? '';
+
+  const renderPanel = () => {
+    switch (activeTab) {
+      case 'income':       return <IncomePanel cash={gameState.cash} ownedAssets={gameState.ownedAssets} onBuy={handleBuyIncome} onShowTip={showTip} />;
+      case 'upgrades':     return <UpgradesPanel cash={gameState.cash} ownedUpgrades={gameState.ownedUpgrades} onBuy={handleBuyUpgrade} onShowTip={showTip} />;
+      case 'savings':      return <SavingsPanel cash={gameState.cash} emergencyFund={gameState.emergencyFund} retirementFund={gameState.retirementFund} onTransfer={handleTransfer} onShowTip={showTip} />;
+      case 'stocks':       return <StockMarket cash={gameState.cash} onTrade={(delta) => setGameState(prev => ({ ...prev, cash: Math.max(0, prev.cash + delta), totalEarned: delta > 0 ? prev.totalEarned + delta : prev.totalEarned }))} />;
+      case 'goals':        return <DailyGoals gameState={gameState} onClaimReward={handleClaimReward} userId={user?.email} />;
+      case 'achievements': return <AchievementsPanel achievements={gameState.achievements} />;
+      case 'friends':      return user ? <FriendsPanel user={user} /> : <p className="text-center text-slate-400 py-8">Please log in to use Friends.</p>;
+      case 'settings':     return <SettingsPanel onReset={handleReset} />;
+      default:             return null;
+    }
+  };
+
+  return (
+    <ThemeProvider>
+      <div className="fixed inset-0 bg-gradient-to-br from-slate-50 via-emerald-50/30 to-blue-50/30 dark:from-slate-950 dark:via-slate-900 dark:to-slate-900 overflow-hidden" style={{ height: '100dvh' }}>
+        <div className="flex flex-col h-full overflow-hidden" style={{ paddingTop: 'env(safe-area-inset-top)', paddingLeft: 'env(safe-area-inset-left)', paddingRight: 'env(safe-area-inset-right)' }}>
+
+          {/* Mobile header — hidden on desktop */}
+          <MobileHeader activeTab={activeTab} activeLabel={activeLabel} />
+
+          <div className="flex-1 overflow-y-auto">
+          <PullToRefresh onRefresh={handleRefresh}>
+            <div className="max-w-7xl mx-auto w-full p-3 md:p-6 pb-28">
+
+              {/* Brand header — desktop only */}
+              <motion.div initial={{ opacity: 0, y: -20 }} animate={{ opacity: 1, y: 0 }} className="hidden md:block text-center mb-6">
+                <h1 className="text-3xl md:text-4xl font-bold bg-gradient-to-r from-emerald-600 to-blue-600 bg-clip-text text-transparent">
+                  Finance Quest
+                </h1>
+                <p className="text-slate-500 dark:text-slate-400 mt-1">Learn financial literacy while building your empire!</p>
+              </motion.div>
+
+              <div className="mb-4">
+                <StatsBar totalEarned={gameState.totalEarned} passiveIncome={effectivePassiveIncome} achievements={gameState.achievements} clickPower={effectiveClickPower} />
+              </div>
+
+              <div className="grid lg:grid-cols-3 gap-4">
+                <div className="lg:col-span-1 flex items-center justify-center py-2 lg:py-8">
+                  <ClickArea cash={gameState.cash} clickPower={effectiveClickPower} onEarn={handleEarn} />
+                </div>
+
+                <div className="lg:col-span-2">
+                  {/* Desktop top tabs */}
+                  <div className="hidden lg:flex gap-1 mb-4 bg-white/80 dark:bg-slate-800/80 p-1 rounded-xl border border-slate-200/50">
+                    {TABS.map(({ id, label }) => (
+                      <button
+                        key={id}
+                        onClick={() => navigateTo(id)}
+                        className={`no-select flex-1 py-2 px-3 rounded-lg text-sm font-medium capitalize transition-colors ${
+                          activeTab === id
+                            ? 'bg-emerald-600 text-white shadow'
+                            : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <motion.div key={activeTab} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.15 }}>
+                    {renderPanel()}
+                  </motion.div>
+                </div>
+              </div>
+            </div>
+          </PullToRefresh>
+          </div>
+
+          <BottomTabBar activeTab={activeTab} onTabChange={navigateTo} />
+
+          <ChallengeEvent
+            challenge={activeChallenge}
+            cash={gameState.cash}
+            onAccept={handleChallengeAccept}
+            onDecline={handleChallengeDecline}
+          />
+
+          {bankrupt && <BankruptcyScreen onRestart={handleBankruptcyRestart} />}
+
+          {activeDynamicEvent && !activeChallenge && (
+            <DynamicEventPopup
+              event={activeDynamicEvent.event}
+              bonusAmount={activeDynamicEvent.bonusAmount}
+              onAccept={handleDynamicEventAccept}
+            />
+          )}
+
+          {offlineEarnings && (
+            <OfflineEarningsModal
+              earnings={offlineEarnings.earnings}
+              duration={offlineEarnings.duration}
+              onClose={handleOfflineCollect}
+            />
+          )}
+
+          <Tutorial onTabChange={navigateTo} />
+          <MascotPopup
+            mascotImageUrl="https://qtrypzzcjebvfcihiynt.supabase.co/storage/v1/object/public/base44-prod/public/69a45c77a83d746475c7b2a9/5dd483f79_generated_image.png"
+            gameState={gameState}
+          />
+          <TipModal
+            isOpen={tipModal.open}
+            tip={tipModal.tip}
+            onClose={() => setTipModal({ open: false, tip: '' })}
+          />
+        </div>
+      </div>
+    </ThemeProvider>
+  );
+}
